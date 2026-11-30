@@ -1,7 +1,9 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreBluetooth
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import IOKit.pwr_mgt
 import IOKit.ps
 import ServiceManagement
@@ -27,6 +29,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // lock with no dialog visible) leaves this nil so the lock can fire.
     private var lastAuthFlowAt: Date?
     private static let lockSuppressWindow: TimeInterval = 3.0
+
+    // Long-press screen lock (see lockScreen). One attempt at a time so a
+    // fallback keystroke can't land in the password field of a screen that
+    // a previous method just locked.
+    private var lockAttemptInFlight = false
+    private var cgSessionProcesses: [Process] = []
 
     // (Password now stored in Keychain, not received via BLE)
 
@@ -910,28 +918,439 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Lock the macOS user session.
-    /// Uses CGSession's `-suspend` action which is the same operation triggered
-    /// by Ctrl-Cmd-Q, requires no admin privileges, and ignores user-customized
-    /// keyboard shortcuts.
+    ///
+    /// Fall through only when the previous method is unavailable or fails.
+    /// Each attempt is confirmed with `isScreenLocked()` after a short delay,
+    /// and the method plus the outcome are written to the in-app log.
+    /// 1. `CGSession -suspend`, only when that binary still exists (pre-Big Sur).
+    /// 2. `SACLockScreenImmediate` from login.framework, via dlopen/dlsym.
+    ///    There is no link-time dependency; a missing symbol is a failure.
+    /// 3. The Lock Screen shortcut as a keystroke. The physical keycode is
+    ///    resolved from the current layout (UCKeyTranslate), falling back to
+    ///    the ASCII-capable layout for non-Latin layouts, so Dvorak/AZERTY
+    ///    press the key that produces the shortcut character rather than the
+    ///    hard-coded US 'Q' position (0x0C). A custom "Lock Screen" entry in
+    ///    the global `NSUserKeyEquivalents` domain (for example `^@q`)
+    ///    overrides the default Ctrl-Cmd-Q.
     private func lockScreen() {
-        let cgSession = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
+        guard !lockAttemptInFlight else {
+            logLock("ignored (already attempting)")
+            return
+        }
+        lockAttemptInFlight = true
+        attemptCGSession { [weak self] locked in
+            guard let self else { return }
+            if locked {
+                self.lockAttemptInFlight = false
+                return
+            }
+            self.attemptSAC { [weak self] locked in
+                guard let self else { return }
+                if locked {
+                    self.lockAttemptInFlight = false
+                    return
+                }
+                self.attemptKeystroke { [weak self] _ in
+                    self?.lockAttemptInFlight = false
+                }
+            }
+        }
+    }
+
+    private static let cgSessionPath = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
+    private static let lockConfirmDelay: TimeInterval = 1.0
+    private static let cgSessionTimeout: TimeInterval = 2.0
+    /// `(shiftKey >> 8) & 0xFF` — UCKeyTranslate's modifier bit for Shift.
+    /// Command/Control/Option stay on the posted CGEvent. Passing them in
+    /// here would turn the character into a control code (Ctrl-Q → 0x11).
+    private static let ucShiftModifierState: UInt32 = 2
+
+    private func logLock(_ message: String) {
+        let line = "lockScreen: \(message)"
+        Task { @MainActor in LogManager.shared.log(line) }
+    }
+
+    /// One-shot gate so a process exit and the launch timeout can't both
+    /// continue the fallback chain. Touched on the main queue only.
+    private final class LockOnce {
+        private var claimed = false
+        func claim() -> Bool {
+            if claimed { return false }
+            claimed = true
+            return true
+        }
+    }
+
+    private func confirmLocked(_ method: String, completion: @escaping (Bool) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.lockConfirmDelay) { [weak self] in
+            let locked = self?.isScreenLocked() ?? false
+            self?.logLock(locked ? "\(method): locked" : "\(method): did not lock")
+            completion(locked)
+        }
+    }
+
+    private func attemptCGSession(_ completion: @escaping (Bool) -> Void) {
+        let path = Self.cgSessionPath
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            logLock("CGSession: unavailable")
+            completion(false)
+            return
+        }
+
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: cgSession)
+        process.executableURL = URL(fileURLWithPath: path)
         process.arguments = ["-suspend"]
+        let gate = LockOnce()
+        // Keep the Process alive until it exits; releasing it drops the
+        // termination handler (and can reap the child before -suspend runs).
+        cgSessionProcesses.append(process)
+        process.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                self?.cgSessionProcesses.removeAll { $0 === proc }
+                guard gate.claim() else { return }
+                let cleanExit = proc.terminationReason == .exit && proc.terminationStatus == 0
+                if self?.isScreenLocked() == true && !cleanExit {
+                    self?.logLock("CGSession: locked")
+                    completion(true)
+                    return
+                }
+                guard cleanExit else {
+                    let why = proc.terminationReason == .exit
+                        ? "exit \(proc.terminationStatus)"
+                        : "signal \(proc.terminationStatus)"
+                    self?.logLock("CGSession: failed (\(why))")
+                    completion(false)
+                    return
+                }
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                self.confirmLocked("CGSession", completion: completion)
+            }
+        }
+
         do {
             try process.run()
         } catch {
-            NSLog("lockScreen: CGSession failed (%@), falling back to keystroke", error.localizedDescription)
-            // Fallback: synthesize Ctrl-Cmd-Q. May fail if user has rebound
-            // the shortcut or doesn't have accessibility permission.
-            let src = CGEventSource(stateID: .hidSystemState)
-            let down = CGEvent(keyboardEventSource: src, virtualKey: 0x0C /* Q */, keyDown: true)
-            let up = CGEvent(keyboardEventSource: src, virtualKey: 0x0C, keyDown: false)
-            down?.flags = [.maskCommand, .maskControl]
-            up?.flags = [.maskCommand, .maskControl]
-            down?.post(tap: .cghidEventTap)
-            up?.post(tap: .cghidEventTap)
+            cgSessionProcesses.removeAll { $0 === process }
+            guard gate.claim() else { return }
+            logLock("CGSession: failed (launch: \(error.localizedDescription))")
+            completion(false)
+            return
         }
+        logLock("CGSession: launched")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.cgSessionTimeout) { [weak self] in
+            guard gate.claim() else { return }
+            if self?.isScreenLocked() == true {
+                self?.logLock("CGSession: locked")
+                completion(true)
+                return
+            }
+            self?.logLock("CGSession: failed (timed out)")
+            completion(false)
+        }
+    }
+
+    private typealias SACLockScreenImmediateFn = @convention(c) () -> Void
+    private static var didResolveSAC = false
+    private static var sacLockFn: SACLockScreenImmediateFn?
+    private static var sacLockError = "unknown"
+    private static let sacLibraryPaths = [
+        "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login",
+        "/System/Library/PrivateFrameworks/login.framework/login",
+    ]
+
+    /// Soft-fail: a missing library or symbol logs and returns nil. Never calls
+    /// a null pointer. The successful dlopen is left open so the pointer stays valid.
+    private func sacLockScreenImmediate() -> SACLockScreenImmediateFn? {
+        if !Self.didResolveSAC {
+            Self.didResolveSAC = true
+            Self.sacLockFn = Self.resolveSACLockFunction()
+        }
+        if Self.sacLockFn == nil {
+            logLock("SACLockScreenImmediate: unavailable (\(Self.sacLockError))")
+        }
+        return Self.sacLockFn
+    }
+
+    private static func resolveSACLockFunction() -> SACLockScreenImmediateFn? {
+        for path in sacLibraryPaths {
+            guard let handle = dlopen(path, RTLD_LAZY) else {
+                sacLockError = dlErrorString()
+                continue
+            }
+            guard let symbol = dlsym(handle, "SACLockScreenImmediate") else {
+                sacLockError = dlErrorString()
+                dlclose(handle)
+                continue
+            }
+            return unsafeBitCast(symbol, to: SACLockScreenImmediateFn.self)
+        }
+        return nil
+    }
+
+    private static func dlErrorString() -> String {
+        guard let pointer = dlerror() else { return "unknown" }
+        return String(cString: pointer)
+    }
+
+    private func attemptSAC(_ completion: @escaping (Bool) -> Void) {
+        if isScreenLocked() {
+            logLock("SACLockScreenImmediate: skipped (screen already locked)")
+            completion(true)
+            return
+        }
+        guard let lock = sacLockScreenImmediate() else {
+            completion(false)
+            return
+        }
+        logLock("SACLockScreenImmediate: invoked")
+        lock()
+        confirmLocked("SACLockScreenImmediate", completion: completion)
+    }
+
+    private struct LockShortcutSpec {
+        var flags: CGEventFlags
+        var character: Character
+        var custom: Bool
+
+        static let `default` = LockShortcutSpec(
+            flags: [.maskControl, .maskCommand], character: "q", custom: false)
+
+        var display: String {
+            Self.display(flags: flags, character: character)
+        }
+
+        static func display(flags: CGEventFlags, character: Character) -> String {
+            var text = ""
+            if flags.contains(.maskControl) { text.append("^") }
+            if flags.contains(.maskCommand) { text.append("@") }
+            if flags.contains(.maskAlternate) { text.append("~") }
+            if flags.contains(.maskShift) { text.append("$") }
+            text.append(character)
+            return text
+        }
+    }
+
+    /// Global-domain App Shortcut for the Apple menu item "Lock Screen"
+    /// (`^` control, `@` command, `~` option, `$` shift, then the key).
+    /// Absent or unusable → Ctrl-Cmd-Q.
+    private func lockShortcutSpec() -> LockShortcutSpec {
+        guard let spec = globalLockScreenShortcut() else { return .default }
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Self.parseKeyEquivalent(trimmed) else {
+            logLock("Lock Screen shortcut '\(trimmed)' is unusable; using ^@q")
+            return .default
+        }
+        return LockShortcutSpec(flags: parsed.flags, character: parsed.character, custom: true)
+    }
+
+    /// `NSUserKeyEquivalents` comes back as an NSDictionary or a Swift dictionary
+    /// depending on who wrote it. Nil when the user has not overridden the menu item.
+    private func globalLockScreenShortcut() -> String? {
+        guard let domain = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain),
+              let raw = domain["NSUserKeyEquivalents"] else {
+            return nil
+        }
+        if let dict = raw as? [String: String] {
+            return dict["Lock Screen"]
+        }
+        if let dict = raw as? [String: Any] {
+            guard let value = dict["Lock Screen"] else { return nil }
+            guard let spec = value as? String else {
+                logLock("Lock Screen shortcut is not a string; using ^@q")
+                return nil
+            }
+            return spec
+        }
+        if let dict = raw as? NSDictionary {
+            guard let value = dict["Lock Screen"] else { return nil }
+            guard let spec = value as? String else {
+                logLock("Lock Screen shortcut is not a string; using ^@q")
+                return nil
+            }
+            return spec
+        }
+        return nil
+    }
+
+    /// Modifiers must precede a single key character. `"^@q"` → Ctrl-Cmd-Q.
+    private static func parseKeyEquivalent(_ spec: String) -> (flags: CGEventFlags, character: Character)? {
+        var flags: CGEventFlags = []
+        var key: Character?
+        for ch in spec {
+            switch ch {
+            case "^":
+                guard key == nil else { return nil }
+                flags.insert(.maskControl)
+            case "@":
+                guard key == nil else { return nil }
+                flags.insert(.maskCommand)
+            case "~":
+                guard key == nil else { return nil }
+                flags.insert(.maskAlternate)
+            case "$":
+                guard key == nil else { return nil }
+                flags.insert(.maskShift)
+            default:
+                guard key == nil else { return nil }
+                key = ch
+            }
+        }
+        guard let key else { return nil }
+        return (flags, key)
+    }
+
+    private func attemptKeystroke(_ completion: @escaping (Bool) -> Void) {
+        if isScreenLocked() {
+            logLock("keystroke: skipped (screen already locked)")
+            completion(true)
+            return
+        }
+        let spec = lockShortcutSpec()
+        guard let resolved = resolveLockKeystroke(spec) else {
+            logLock("keystroke: failed (no keycode for \(spec.display))")
+            completion(false)
+            return
+        }
+        if !AXIsProcessTrusted() {
+            logLock("keystroke: no accessibility permission; the shortcut may be ignored")
+        }
+        guard postLockKeystroke(keyCode: resolved.keyCode, flags: resolved.flags) else {
+            logLock("keystroke: failed (could not create events)")
+            completion(false)
+            return
+        }
+        let origin = spec.custom ? " (NSUserKeyEquivalents)" : ""
+        let hex = String(format: "0x%02X", UInt(resolved.keyCode))
+        logLock("keystroke: posting \(resolved.display) keyCode=\(resolved.keyCode) (\(hex))\(origin)")
+        confirmLocked("keystroke", completion: completion)
+    }
+
+    private func resolveLockKeystroke(_ spec: LockShortcutSpec) -> (flags: CGEventFlags, keyCode: CGKeyCode, display: String)? {
+        // Letters ignore case so "^@Q" and "^@q" are the same physical key.
+        // Shift in the shortcut is a CGEvent flag, not a different key.
+        if let code = keyCodeForLockCharacter(spec.character, modifierState: 0, lettersIgnoreCase: spec.character.isLetter) {
+            return (spec.flags, code, spec.display)
+        }
+        // Symbols that only exist on the shifted layer ("!"). Add Shift if
+        // the stored equivalent didn't already include `$`.
+        if let code = keyCodeForLockCharacter(spec.character, modifierState: Self.ucShiftModifierState, lettersIgnoreCase: false) {
+            var flags = spec.flags
+            flags.insert(.maskShift)
+            let display = LockShortcutSpec.display(flags: flags, character: spec.character)
+            return (flags, code, display)
+        }
+        return nil
+    }
+
+    /// Current keyboard layout first. Layouts that don't produce the Latin
+    /// shortcut character (Cyrillic, or a layout with no 'uchr' data) fall
+    /// through to the ASCII-capable layout — the same layout command-key
+    /// shortcuts use in that situation.
+    private func keyCodeForLockCharacter(_ character: Character, modifierState: UInt32, lettersIgnoreCase: Bool) -> CGKeyCode? {
+        for source in lockLayoutSources() {
+            if let code = keyCode(matching: character, in: source, modifierState: modifierState, lettersIgnoreCase: lettersIgnoreCase) {
+                return code
+            }
+        }
+        return nil
+    }
+
+    private func lockLayoutSources() -> [TISInputSource] {
+        var sources: [TISInputSource] = []
+        if let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() {
+            sources.append(current)
+        }
+        if let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() {
+            sources.append(ascii)
+        }
+        return sources
+    }
+
+    /// `TISGetInputSourceProperty` is main-thread-only. The lock chain always
+    /// calls this from the main queue.
+    private func keyCode(matching character: Character, in source: TISInputSource,
+                         modifierState: UInt32, lettersIgnoreCase: Bool) -> CGKeyCode? {
+        // takeUnretainedValue balances ARC: the layout data is owned by the
+        // input source (a +0 reference). unsafeBitCast to CFData would release
+        // it when the local dies.
+        withExtendedLifetime(source) { () -> CGKeyCode? in
+            guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+                return nil
+            }
+            let layoutData = Unmanaged<CFData>.fromOpaque(UnsafeRawPointer(raw)).takeUnretainedValue()
+            guard let bytes = CFDataGetBytePtr(layoutData) else { return nil }
+            let keyLayout = unsafeBitCast(bytes, to: UnsafePointer<CoreServices.UCKeyboardLayout>.self)
+            let target = String(character)
+            let fold: (String) -> String = { $0.lowercased(with: Locale(identifier: "en_US_POSIX")) }
+            let keyboardType = UInt32(LMGetKbdType())
+            var foldedMatch: CGKeyCode?
+
+            for rawCode in 0..<128 {
+                let code = UInt16(rawCode)
+                guard let produced = translatedCharacter(keyLayout, keyCode: code, modifierState: modifierState, keyboardType: keyboardType),
+                      !produced.isEmpty else { continue }
+                if produced == target {
+                    return CGKeyCode(code)
+                }
+                if lettersIgnoreCase, foldedMatch == nil, produced.count == 1, target.count == 1,
+                   fold(produced) == fold(target) {
+                    foldedMatch = CGKeyCode(code)
+                }
+            }
+            return foldedMatch
+        }
+    }
+
+    private func translatedCharacter(_ keyLayout: UnsafePointer<CoreServices.UCKeyboardLayout>,
+                                     keyCode: UInt16, modifierState: UInt32, keyboardType: UInt32) -> String? {
+        var deadKeyState: UInt32 = 0
+        let maxLength = 4
+        var length = 0
+        var characters = [UniChar](repeating: 0, count: maxLength)
+        let error = CoreServices.UCKeyTranslate(
+            keyLayout,
+            keyCode,
+            UInt16(CoreServices.kUCKeyActionDisplay),
+            modifierState,
+            keyboardType,
+            OptionBits(CoreServices.kUCKeyTranslateNoDeadKeysMask),
+            &deadKeyState,
+            maxLength,
+            &length,
+            &characters
+        )
+        guard error == 0, length > 0 else { return nil } // 0 == noErr
+        let count = min(length, characters.count)
+        return characters.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return nil }
+            return String(utf16CodeUnits: base, count: count)
+        }
+    }
+
+    private func postLockKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
+        let src = CGEventSource(stateID: .hidSystemState)
+        // Clear any stuck modifier keys (e.g. CTRL from the BLE HID wake key)
+        // by posting flagsChanged with empty flags before the shortcut.
+        if let flagsEvent = CGEvent(source: src) {
+            flagsEvent.type = .flagsChanged
+            flagsEvent.flags = []
+            flagsEvent.post(tap: .cghidEventTap)
+        }
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
+            return false
+        }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
     /// Check if a password field (AXSecureTextField) is currently focused
